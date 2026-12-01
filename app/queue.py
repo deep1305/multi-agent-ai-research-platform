@@ -1,6 +1,7 @@
 import json
 import uuid
 import redis.asyncio as aioredis
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from app.config import Config
 
 
@@ -39,13 +40,18 @@ async def ensure_group(redis: aioredis.Redis, config: Config) -> None:
 
 
 async def consume_jobs(redis: aioredis.Redis, config: Config) -> list[dict]:
-    messages = await redis.xreadgroup(
-        config.consumer_group,
-        config.consumer_name,
-        {config.stream_key: ">"},
-        count=1,
-        block=5000,
-    )
+    try:
+        messages = await redis.xreadgroup(
+            config.consumer_group,
+            config.consumer_name,
+            {config.stream_key: ">"},
+            count=1,
+            block=4000,  # stay under the client's read timeout (5 s on ElastiCache)
+        )
+    except RedisTimeoutError:
+        # The queue was empty for the whole BLOCK window and the client's socket
+        # timeout fired first. That's an idle queue, not a failure.
+        return []
     if not messages:
         return []
     jobs = []

@@ -1,6 +1,7 @@
 import asyncio
 import difflib
 import hashlib
+import logging
 from datetime import datetime
 from io import BytesIO
 from reportlab.pdfgen import canvas
@@ -8,6 +9,8 @@ from reportlab.lib.pagesizes import A4
 from app.config import Config
 from app.pool import get_pool
 from app.memory import _model
+
+logger = logging.getLogger(__name__)
 
 
 def generate_pdf(title: str, content: str) -> bytes:
@@ -117,7 +120,9 @@ async def summarize_report_changes(config: Config, redis, topic: str) -> dict | 
     cached = await redis.get(cache_key)
     if cached:
         summary = cached
+        logger.info(f"Change summary for '{topic}': served from cache")
     else:
+        logger.info(f"Change summary for '{topic}': generated (1 LLM call)")
         limit = config.agent_report_truncate
         summary = await _judge(config, _CHANGES_PROMPT.format(
             topic=topic,
