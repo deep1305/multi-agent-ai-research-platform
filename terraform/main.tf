@@ -14,7 +14,7 @@ terraform {
   #   terraform init -backend-config=backend.hcl
   # bootstrap.bat writes backend.hcl (gitignored); see backend.hcl.example.
   backend "s3" {
-    key           = "terraform.tfstate"
+    key            = "terraform.tfstate"
     region         = "us-east-1"
     dynamodb_table = "research-agent-tf-locks"
     encrypt        = true
@@ -384,6 +384,13 @@ resource "aws_db_subnet_group" "main" {
   subnet_ids = aws_subnet.private[*].id
 }
 
+# Suffix for the final snapshot name. A fixed name collides with the snapshot left by the
+# previous destroy, so the next destroy fails. random_id is stable for the life of the
+# stack (no diff on every plan, unlike timestamp()) and new after each rebuild.
+resource "random_id" "snapshot_suffix" {
+  byte_length = 4
+}
+
 resource "random_password" "db_password" {
   length  = 24
   special = false
@@ -404,7 +411,7 @@ resource "aws_db_instance" "postgres" {
   multi_az                  = var.db_multi_az
   deletion_protection       = false
   skip_final_snapshot       = false
-  final_snapshot_identifier = "${var.project}-postgres-final-snapshot"
+  final_snapshot_identifier = "${var.project}-postgres-final-${random_id.snapshot_suffix.hex}"
   backup_retention_period   = 7
   backup_window             = "03:00-04:00"
   maintenance_window        = "sun:05:00-sun:06:00"
@@ -603,20 +610,43 @@ resource "aws_cloudwatch_log_group" "tensorzero" {
 
 # ─── Secrets Manager ─────────────────────────────────────────────────────────
 
+# Two secrets with different owners:
+#   research-agent/llm-keys : third-party API keys, entered by a human in the console.
+#                             Terraform only creates the placeholders and then ignores the
+#                             value, so `terraform apply` never overwrites real keys.
+#   research-agent/config   : everything Terraform knows (endpoints, IDs, tuning), fully managed.
+
+resource "aws_secretsmanager_secret" "llm_keys" {
+  name = "research-agent/llm-keys"
+  # Delete immediately on destroy. The default 30-day recovery window keeps the name
+  # reserved, so recreating the stack fails with "already scheduled for deletion".
+  recovery_window_in_days = 0
+}
+
+resource "aws_secretsmanager_secret_version" "llm_keys" {
+  secret_id = aws_secretsmanager_secret.llm_keys.id
+
+  secret_string = jsonencode({
+    OPENAI_API_KEY    = "REPLACE_ME"
+    GROQ_API_KEY      = "REPLACE_ME"
+    LANGSMITH_API_KEY = "REPLACE_ME"
+  })
+
+  lifecycle {
+    ignore_changes = [secret_string]
+  }
+}
+
 resource "aws_secretsmanager_secret" "config" {
-  name = "research-agent/config"
+  name                    = "research-agent/config"
+  recovery_window_in_days = 0 # see llm_keys above
 }
 
 resource "aws_secretsmanager_secret_version" "config" {
   secret_id = aws_secretsmanager_secret.config.id
 
   secret_string = jsonencode({
-    # LLM providers consumed by TensorZero sidecar
-    OPENAI_API_KEY = "REPLACE_ME"
-    GROQ_API_KEY   = "REPLACE_ME"
-
-    # Observability
-    LANGSMITH_API_KEY = "REPLACE_ME"
+    # Observability (the LangSmith API key itself lives in research-agent/llm-keys)
     LANGCHAIN_PROJECT = "research-agent"
     LANGSMITH_DATASET = "research-agent-reports"
 
@@ -674,7 +704,7 @@ resource "aws_ecs_task_definition" "app" {
   container_definitions = jsonencode([
     {
       name      = "app"
-      image     = var.app_image
+      image     = "${aws_ecr_repository.app.repository_url}:${var.image_tag}"
       essential = true
 
       portMappings = [{
@@ -703,7 +733,7 @@ resource "aws_ecs_task_definition" "app" {
     },
     {
       name      = "tensorzero"
-      image     = var.tensorzero_image
+      image     = "${aws_ecr_repository.tensorzero.repository_url}:${var.image_tag}"
       essential = true
 
       portMappings = [{
@@ -714,11 +744,11 @@ resource "aws_ecs_task_definition" "app" {
       secrets = [
         {
           name      = "OPENAI_API_KEY"
-          valueFrom = "${aws_secretsmanager_secret.config.arn}:OPENAI_API_KEY::"
+          valueFrom = "${aws_secretsmanager_secret.llm_keys.arn}:OPENAI_API_KEY::"
         },
         {
           name      = "GROQ_API_KEY"
-          valueFrom = "${aws_secretsmanager_secret.config.arn}:GROQ_API_KEY::"
+          valueFrom = "${aws_secretsmanager_secret.llm_keys.arn}:GROQ_API_KEY::"
         }
       ]
 
@@ -745,7 +775,7 @@ resource "aws_ecs_task_definition" "pyrit" {
 
   container_definitions = jsonencode([{
     name      = "pyrit"
-    image     = var.pyrit_image
+    image     = "${aws_ecr_repository.pyrit.repository_url}:${var.image_tag}"
     essential = true
 
     portMappings = [{
@@ -767,6 +797,12 @@ resource "aws_ecs_task_definition" "pyrit" {
         value = "redis://${aws_elasticache_cluster.redis.cache_nodes[0].address}:6379"
       }
     ]
+
+    # The red-team runner must authenticate like a real client, or every attack gets 401
+    secrets = [{
+      name      = "API_KEY"
+      valueFrom = "${aws_secretsmanager_secret.config.arn}:API_KEY::"
+    }]
 
     logConfiguration = {
       logDriver = "awslogs"
@@ -800,8 +836,17 @@ resource "aws_ecs_service" "app" {
     container_port   = 8000
   }
 
+  # The service only references the target group, but ECS rejects a target group that
+  # isn't attached to a load balancer yet. Without this, the first apply could race the
+  # listener and fail with "target group does not have an associated load balancer".
+  depends_on = [aws_lb_listener.http, aws_lb_listener.https]
+
+  # Ownership split: Terraform builds the infrastructure, CI (deploy.yml) owns which image
+  # revision runs. CI registers a new task definition revision tagged with the git SHA;
+  # without ignoring task_definition, the next `terraform apply` would roll the service
+  # back to Terraform's own `:latest` revision. desired_count belongs to auto-scaling.
   lifecycle {
-    ignore_changes = [desired_count]
+    ignore_changes = [desired_count, task_definition]
   }
 }
 
@@ -822,6 +867,12 @@ resource "aws_ecs_service" "pyrit" {
     target_group_arn = aws_lb_target_group.pyrit.arn
     container_name   = "pyrit"
     container_port   = 8001
+  }
+
+  depends_on = [aws_lb_listener.pyrit] # same listener race as the app service
+
+  lifecycle {
+    ignore_changes = [task_definition] # CI owns the running revision (see the app service)
   }
 }
 

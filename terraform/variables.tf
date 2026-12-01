@@ -8,17 +8,9 @@ variable "project" {
   default     = "research-agent"
 }
 
-variable "app_image" {
-  description = "ECR image URI for the main app"
-}
-
-variable "pyrit_image" {
-  description = "ECR image URI for the PyRIT dashboard"
-}
-
-variable "tensorzero_image" {
-  description = "ECR image URI for TensorZero gateway sidecar"
-  default     = "placeholder"
+variable "image_tag" {
+  description = "Image tag deployed from each ECR repository (CI pushes both :<git-sha> and :latest)"
+  default     = "latest"
 }
 
 variable "api_key" {

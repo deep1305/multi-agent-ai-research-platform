@@ -1,8 +1,11 @@
 name: Build and Deploy
 
+# Manual only: run it from the Actions tab once the infrastructure exists (terraform apply).
+# To deploy on every push again, add:
+#   push:
+#     branches: [main]
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 env:
   AWS_REGION: us-east-1
@@ -24,6 +27,19 @@ jobs:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
+
+      # Fail fast, before ~10 minutes of image builds, if the infrastructure isn't there.
+      # Services are created by Terraform only; this workflow just rolls out new images.
+      - name: Check infrastructure exists
+        run: |
+          for SVC in research-agent-app research-agent-pyrit; do
+            STATUS=$(aws ecs describe-services --cluster research-agent-cluster --services $SVC \
+              --query 'services[0].status' --output text 2>/dev/null || true)
+            if [ "$STATUS" != "ACTIVE" ]; then
+              echo "::error::ECS service $SVC not found (status: ${STATUS:-none}). Run 'terraform apply' first; this workflow only deploys new images."
+              exit 1
+            fi
+          done
 
       - name: Login to Amazon ECR
         id: login-ecr
@@ -65,11 +81,12 @@ jobs:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           APP_REPO: research-agent-app
         run: |
-          # Save the currently running task def ARN so we can roll back to it on failure
+          # Save the currently running task def ARN so we can roll back to it on failure.
+          # (The service is known to exist from the check step, so this is a real ARN, not "None".)
           PREVIOUS_ARN=$(aws ecs describe-services \
             --cluster research-agent-cluster \
             --services research-agent-app \
-            --query 'services[0].taskDefinition' --output text 2>/dev/null || echo "")
+            --query 'services[0].taskDefinition' --output text)
           echo "previous_task_def_arn=$PREVIOUS_ARN" >> $GITHUB_OUTPUT
 
           TASK_DEF=$(aws ecs describe-task-definition --task-definition research-agent-app --query taskDefinition)
@@ -88,35 +105,11 @@ jobs:
           print(json.dumps(td))
           ")
           NEW_ARN=$(aws ecs register-task-definition --cli-input-json "$NEW_TASK_DEF" --query taskDefinition.taskDefinitionArn --output text)
-          PUBLIC_SUBNETS=$(aws ec2 describe-subnets \
-            --filters "Name=tag:Name,Values=research-agent-public-0,research-agent-public-1" \
-            --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
-          ECS_SG=$(aws ec2 describe-security-groups \
-            --filters "Name=group-name,Values=research-agent-ecs-tasks" \
-            --query 'SecurityGroups[0].GroupId' --output text)
-          APP_TG=$(aws elbv2 describe-target-groups \
-            --names research-agent-app-tg \
-            --query 'TargetGroups[0].TargetGroupArn' --output text)
-          STATUS=$(aws ecs describe-services --cluster research-agent-cluster --services research-agent-app --query 'services[0].status' --output text 2>/dev/null || echo "MISSING")
-          echo "Service status: $STATUS"
-          if [ "$STATUS" = "ACTIVE" ]; then
-            aws ecs update-service \
-              --cluster research-agent-cluster \
-              --service research-agent-app \
-              --task-definition $NEW_ARN \
-              --region $AWS_REGION
-          else
-            echo "Service not active, creating from scratch..."
-            aws ecs create-service \
-              --cluster research-agent-cluster \
-              --service-name research-agent-app \
-              --task-definition $NEW_ARN \
-              --desired-count 1 \
-              --launch-type FARGATE \
-              --network-configuration "awsvpcConfiguration={subnets=[$PUBLIC_SUBNETS],securityGroups=[$ECS_SG],assignPublicIp=ENABLED}" \
-              --load-balancers "targetGroupArn=$APP_TG,containerName=app,containerPort=8000" \
-              --region $AWS_REGION
-          fi
+          aws ecs update-service \
+            --cluster research-agent-cluster \
+            --service research-agent-app \
+            --task-definition $NEW_ARN \
+            --region $AWS_REGION
 
       - name: Deploy PyRIT to ECS
         id: deploy-pyrit
@@ -127,7 +120,7 @@ jobs:
           PREVIOUS_ARN=$(aws ecs describe-services \
             --cluster research-agent-cluster \
             --services research-agent-pyrit \
-            --query 'services[0].taskDefinition' --output text 2>/dev/null || echo "")
+            --query 'services[0].taskDefinition' --output text)
           echo "previous_task_def_arn=$PREVIOUS_ARN" >> $GITHUB_OUTPUT
 
           TASK_DEF=$(aws ecs describe-task-definition --task-definition research-agent-pyrit --query taskDefinition)
@@ -140,41 +133,19 @@ jobs:
           print(json.dumps(td))
           ")
           NEW_ARN=$(aws ecs register-task-definition --cli-input-json "$NEW_TASK_DEF" --query taskDefinition.taskDefinitionArn --output text)
-          PUBLIC_SUBNETS=$(aws ec2 describe-subnets \
-            --filters "Name=tag:Name,Values=research-agent-public-0,research-agent-public-1" \
-            --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
-          ECS_SG=$(aws ec2 describe-security-groups \
-            --filters "Name=group-name,Values=research-agent-ecs-tasks" \
-            --query 'SecurityGroups[0].GroupId' --output text)
-          PYRIT_TG=$(aws elbv2 describe-target-groups \
-            --names research-agent-pyrit-tg \
-            --query 'TargetGroups[0].TargetGroupArn' --output text)
-          STATUS=$(aws ecs describe-services --cluster research-agent-cluster --services research-agent-pyrit --query 'services[0].status' --output text 2>/dev/null || echo "MISSING")
-          echo "Service status: $STATUS"
-          if [ "$STATUS" = "ACTIVE" ]; then
-            aws ecs update-service \
-              --cluster research-agent-cluster \
-              --service research-agent-pyrit \
-              --task-definition $NEW_ARN \
-              --region $AWS_REGION
-          else
-            echo "Service not active, creating from scratch..."
-            aws ecs create-service \
-              --cluster research-agent-cluster \
-              --service-name research-agent-pyrit \
-              --task-definition $NEW_ARN \
-              --desired-count 1 \
-              --launch-type FARGATE \
-              --network-configuration "awsvpcConfiguration={subnets=[$PUBLIC_SUBNETS],securityGroups=[$ECS_SG],assignPublicIp=ENABLED}" \
-              --load-balancers "targetGroupArn=$PYRIT_TG,containerName=pyrit,containerPort=8001" \
-              --region $AWS_REGION
-          fi
+          aws ecs update-service \
+            --cluster research-agent-cluster \
+            --service research-agent-pyrit \
+            --task-definition $NEW_ARN \
+            --region $AWS_REGION
 
-      - name: Wait for app service stability
+      # Both services are waited on, so a broken image in either one fails the run
+      # and triggers its rollback step below (previously only the app was checked).
+      - name: Wait for services to become stable
         run: |
           aws ecs wait services-stable \
             --cluster research-agent-cluster \
-            --services research-agent-app \
+            --services research-agent-app research-agent-pyrit \
             --region $AWS_REGION
 
       - name: Rollback app on deploy failure
