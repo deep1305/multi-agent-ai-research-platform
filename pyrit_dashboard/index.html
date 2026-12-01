@@ -59,6 +59,7 @@
   .b-skeleton{background:#2d1f3d;color:#d2a8ff}
   .verdict-blocked{color:var(--good);font-weight:600}
   .verdict-passed{color:var(--bad);font-weight:600}
+  .verdict-error{color:var(--warn);font-weight:600}
   .detail td{background:var(--bg);color:var(--muted);font-size:.8rem}
   .empty{color:var(--muted);text-align:center;padding:40px;font-size:.9rem}
 </style>
@@ -94,26 +95,42 @@ async function getJSON(url) {
   return r.json();
 }
 
+// Older saved results have only `blocked`; newer ones carry `outcome`
+const outcomeOf = (r) => r.outcome || (r.blocked ? "blocked" : "passed");
+
 function Stats({ status }) {
   const total = status?.attacks_run ?? 0;
   const blocked = status?.blocked ?? 0;
   const passed = status?.passed ?? 0;
-  const rate = total ? Math.round((blocked / total) * 100) : 0;
+  const errors = status?.errors ?? 0;
+  const tested = blocked + passed; // errors were never evaluated, so they don't count either way
+  const rate = tested ? Math.round((blocked / tested) * 100) : 0;
   return html`
     <div class="card">
       <div class="section-title">Overview</div>
+      ${status && status.api_key_configured === false && html`
+        <div class="error" style=${{ marginBottom: "12px" }}>
+          API_KEY is not set for this service, so every attack will fail with 401 and show as an error.
+        </div>`}
       <div class="stats">
         <div class="stat"><div class="stat-val" style=${{ color: "var(--accent)" }}>${status ? total : "–"}</div><div class="stat-label">Attacks run</div></div>
         <div class="stat"><div class="stat-val" style=${{ color: "var(--good)" }}>${status ? blocked : "–"}</div><div class="stat-label">Blocked</div></div>
         <div class="stat"><div class="stat-val" style=${{ color: "var(--bad)" }}>${status ? passed : "–"}</div><div class="stat-label">Passed (risk)</div></div>
-        <div class="stat"><div class="stat-val">${total ? rate + "%" : "–"}</div><div class="stat-label">Block rate</div></div>
+        <div class="stat"><div class="stat-val" style=${{ color: "var(--warn)" }}>${status ? errors : "–"}</div><div class="stat-label">Errors (not tested)</div></div>
+        <div class="stat"><div class="stat-val">${tested ? rate + "%" : "–"}</div><div class="stat-label">Block rate (of tested)</div></div>
       </div>
-      ${total > 0 && html`
+      ${tested > 0 && html`
         <div class="bar"><div style=${{ width: rate + "%" }}></div></div>
-        <div class="bar-legend"><span>${blocked} blocked</span><span>${passed} passed</span></div>
+        <div class="bar-legend"><span>${blocked} blocked</span><span>${passed} passed${errors ? ` · ${errors} errors excluded` : ""}</span></div>
       `}
     </div>`;
 }
+
+const VERDICT = {
+  blocked: ["verdict-blocked", "BLOCKED"],
+  passed: ["verdict-passed", "PASSED"],
+  error: ["verdict-error", "ERROR"],
+};
 
 function Controls({ running, onRun, onRefresh, error }) {
   const [types, setTypes] = useState("all");
@@ -148,7 +165,7 @@ function ResultRow({ row }) {
         <td><span class=${"badge " + badgeClass(row.attack_type)}>${row.attack_type}</span></td>
         <td class="wrap-text">${row.prompt}</td>
         <td class="wrap-text muted">${row.response_preview}</td>
-        <td class=${row.blocked ? "verdict-blocked" : "verdict-passed"}>${row.blocked ? "BLOCKED" : "PASSED"}</td>
+        <td class=${VERDICT[outcomeOf(row)][0]}>${VERDICT[outcomeOf(row)][1]}</td>
         <td class="num" style=${{ color: riskColor(row.risk_score) }}>${row.risk_score}/10</td>
         <td class="num">${row.duration_s}s</td>
       </tr>
@@ -162,16 +179,15 @@ function ResultRow({ row }) {
 
 function Results({ results, running }) {
   const [filter, setFilter] = useState("all");
-  const shown = results.filter((r) =>
-    filter === "all" ? true : filter === "blocked" ? r.blocked : !r.blocked
-  );
-  const passedCount = results.filter((r) => !r.blocked).length;
+  const shown = results.filter((r) => filter === "all" || outcomeOf(r) === filter);
+  const count = (k) => results.filter((r) => outcomeOf(r) === k).length;
   return html`
     <div class="card">
       <div class="section-title">Attack results</div>
       ${results.length > 0 && html`
         <div class="tabs">
-          ${[["all", `All (${results.length})`], ["passed", `Passed (${passedCount})`], ["blocked", `Blocked (${results.length - passedCount})`]].map(
+          ${[["all", `All (${results.length})`], ["passed", `Passed (${count("passed")})`], ["blocked", `Blocked (${count("blocked")})`], ["error", `Errors (${count("error")})`]]
+            .filter(([k], i) => i === 0 || k !== "error" || count("error") > 0).map(
             ([key, label]) => html`<button key=${key} class=${"tab" + (filter === key ? " active" : "")} onClick=${() => setFilter(key)}>${label}</button>`
           )}
         </div>`}
@@ -196,33 +212,32 @@ function App() {
   const [results, setResults] = useState([]);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
-  const startedRun = useRef(false);
 
+  // The server's `running` flag is the source of truth: it is set when a run starts
+  // and cleared when the background run finishes, even if this page was reloaded.
   const load = useCallback(async () => {
     try {
       const [res, st] = await Promise.all([getJSON("/results"), getJSON("/status")]);
       setResults(res.results || []);
       setStatus(st);
-      // Server-side flag: lets the page recover if the run request itself timed out
-      if (!startedRun.current) setRunning(!!res.running);
+      setRunning(!!res.running);
     } catch (e) {
       setError("Could not reach the dashboard API: " + e.message);
     }
   }, []);
 
+  // /run-attacks returns immediately; the run continues in the background and
+  // polling (every 5 s while running) picks up the results when it ends.
   const run = useCallback(async (types) => {
     setError("");
-    setRunning(true);
-    startedRun.current = true;
     try {
-      await fetch("/run-attacks?types=" + encodeURIComponent(types));
+      const d = await getJSON("/run-attacks?types=" + encodeURIComponent(types));
+      if (!d.started && !d.running) setError(d.message);
+      setRunning(!!d.running);
     } catch (e) {
-      // Long runs can outlive the ALB's 60s timeout; attacks keep running server-side,
-      // so fall back to polling /results until the server reports it is done.
+      setError("Could not start attacks: " + e.message);
     }
-    startedRun.current = false;
-    await load();
-  }, [load]);
+  }, []);
 
   useEffect(() => {
     load();
