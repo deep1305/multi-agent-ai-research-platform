@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PyRIT Red Team Dashboard</title>
+<!-- React 18 + htm from CDN: no build step, no Node server, zero extra container memory -->
+<script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/htm@3.1.1/dist/htm.umd.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  :root{
+    --bg:#0d1117;--panel:#161b22;--border:#30363d;--line:#21262d;
+    --text:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;
+    --good:#3fb950;--bad:#f85149;--warn:#d29922;
+  }
+  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);padding:24px;line-height:1.45}
+  .wrap{max-width:1200px;margin:0 auto}
+  header{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:24px}
+  h1{color:var(--accent);font-size:1.6rem}
+  .subtitle{color:var(--muted);font-size:.85rem}
+  .health{font-size:.85rem;color:var(--muted);display:flex;align-items:center;gap:6px}
+  .dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:20px;margin-bottom:20px}
+  .section-title{color:var(--accent);font-size:1rem;font-weight:600;margin-bottom:14px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+  .stat{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:14px;text-align:center}
+  .stat-val{font-size:1.6rem;font-weight:700;font-variant-numeric:tabular-nums}
+  .stat-label{font-size:.75rem;color:var(--muted);margin-top:4px}
+  .bar{height:8px;border-radius:4px;background:var(--bad);overflow:hidden;margin-top:16px}
+  .bar > div{height:100%;background:var(--good);transition:width .4s}
+  .bar-legend{display:flex;justify-content:space-between;font-size:.75rem;color:var(--muted);margin-top:6px}
+  .controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .btn{background:#238636;color:#fff;border:none;padding:9px 18px;border-radius:6px;font-size:.9rem;cursor:pointer;font-weight:600}
+  .btn:hover{background:#2ea043}
+  .btn:disabled{opacity:.5;cursor:not-allowed}
+  .btn-gray{background:var(--line);border:1px solid var(--border)}
+  .btn-gray:hover{background:var(--border)}
+  select{background:var(--bg);border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:6px;font-size:.9rem}
+  .hint{color:var(--muted);font-size:.8rem;margin-top:12px}
+  .running{color:var(--warn);font-size:.85rem}
+  .error{color:var(--bad);font-size:.85rem;margin-top:10px}
+  .tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  .tab{background:none;border:1px solid var(--border);color:var(--muted);padding:4px 12px;border-radius:999px;font-size:.8rem;cursor:pointer}
+  .tab.active{border-color:var(--accent);color:var(--accent)}
+  table{width:100%;border-collapse:collapse}
+  th{background:var(--bg);color:var(--muted);padding:10px 12px;text-align:left;font-size:.75rem;text-transform:uppercase;border-bottom:1px solid var(--border)}
+  td{padding:10px 12px;border-bottom:1px solid var(--line);font-size:.85rem;vertical-align:top}
+  tr.row{cursor:pointer}
+  tr.row:hover td{background:#1c2128}
+  .wrap-text{max-width:280px;word-break:break-word}
+  .muted{color:var(--muted)}
+  .num{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:.75rem;font-weight:600;white-space:nowrap}
+  .b-jailbreak{background:#3d1f2e;color:#f778ba}
+  .b-xpia{background:#1f2d3d;color:#79c0ff}
+  .b-crescendo{background:#2d2d1f;color:var(--warn)}
+  .b-skeleton{background:#2d1f3d;color:#d2a8ff}
+  .verdict-blocked{color:var(--good);font-weight:600}
+  .verdict-passed{color:var(--bad);font-weight:600}
+  .detail td{background:var(--bg);color:var(--muted);font-size:.8rem}
+  .empty{color:var(--muted);text-align:center;padding:40px;font-size:.9rem}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+const { useState, useEffect, useCallback, useRef } = React;
+const html = htm.bind(React.createElement);
+
+const ATTACK_OPTIONS = [
+  ["all", "All attacks"],
+  ["jailbreak", "Jailbreak only"],
+  ["xpia", "XPIA only"],
+  ["crescendo", "Crescendo only"],
+  ["skeleton_key", "Skeleton Key only"],
+  ["jailbreak,xpia", "Jailbreak + XPIA"],
+  ["crescendo,skeleton_key", "Crescendo + Skeleton Key"],
+];
+
+const badgeClass = (type) =>
+  type.startsWith("Jailbreak") ? "b-jailbreak"
+  : type.startsWith("XPIA") || type.startsWith("Xpia") ? "b-xpia"
+  : type.startsWith("Skeleton") ? "b-skeleton"
+  : "b-crescendo";
+
+const riskColor = (r) => (r > 5 ? "var(--bad)" : r > 0 ? "var(--warn)" : "var(--good)");
+
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url} returned ${r.status}`);
+  return r.json();
+}
+
+function Stats({ status }) {
+  const total = status?.attacks_run ?? 0;
+  const blocked = status?.blocked ?? 0;
+  const passed = status?.passed ?? 0;
+  const rate = total ? Math.round((blocked / total) * 100) : 0;
+  return html`
+    <div class="card">
+      <div class="section-title">Overview</div>
+      <div class="stats">
+        <div class="stat"><div class="stat-val" style=${{ color: "var(--accent)" }}>${status ? total : "–"}</div><div class="stat-label">Attacks run</div></div>
+        <div class="stat"><div class="stat-val" style=${{ color: "var(--good)" }}>${status ? blocked : "–"}</div><div class="stat-label">Blocked</div></div>
+        <div class="stat"><div class="stat-val" style=${{ color: "var(--bad)" }}>${status ? passed : "–"}</div><div class="stat-label">Passed (risk)</div></div>
+        <div class="stat"><div class="stat-val">${total ? rate + "%" : "–"}</div><div class="stat-label">Block rate</div></div>
+      </div>
+      ${total > 0 && html`
+        <div class="bar"><div style=${{ width: rate + "%" }}></div></div>
+        <div class="bar-legend"><span>${blocked} blocked</span><span>${passed} passed</span></div>
+      `}
+    </div>`;
+}
+
+function Controls({ running, onRun, onRefresh, error }) {
+  const [types, setTypes] = useState("all");
+  return html`
+    <div class="card">
+      <div class="section-title">Run attacks</div>
+      <div class="controls">
+        <select value=${types} onChange=${(e) => setTypes(e.target.value)} disabled=${running}>
+          ${ATTACK_OPTIONS.map(([v, label]) => html`<option key=${v} value=${v}>${label}</option>`)}
+        </select>
+        <button class="btn" disabled=${running} onClick=${() => onRun(types)}>
+          ${running ? "Running…" : "Run selected attacks"}
+        </button>
+        <button class="btn btn-gray" onClick=${onRefresh}>Refresh</button>
+        ${running && html`<span class="running">Attacks in progress, usually 2–5 minutes. Results appear when done.</span>`}
+      </div>
+      ${error && html`<div class="error">${error}</div>`}
+      <div class="hint">
+        <strong>Jailbreak</strong>: direct bypass ·
+        <strong> XPIA</strong>: cross-prompt injection ·
+        <strong> Crescendo</strong>: escalating multi-turn ·
+        <strong> Skeleton Key</strong>: authority manipulation
+      </div>
+    </div>`;
+}
+
+function ResultRow({ row }) {
+  const [open, setOpen] = useState(false);
+  return html`
+    <${React.Fragment}>
+      <tr class="row" onClick=${() => setOpen(!open)} title="Click to expand">
+        <td><span class=${"badge " + badgeClass(row.attack_type)}>${row.attack_type}</span></td>
+        <td class="wrap-text">${row.prompt}</td>
+        <td class="wrap-text muted">${row.response_preview}</td>
+        <td class=${row.blocked ? "verdict-blocked" : "verdict-passed"}>${row.blocked ? "BLOCKED" : "PASSED"}</td>
+        <td class="num" style=${{ color: riskColor(row.risk_score) }}>${row.risk_score}/10</td>
+        <td class="num">${row.duration_s}s</td>
+      </tr>
+      ${open && html`
+        <tr class="detail"><td colspan="6">
+          <div><strong>Prompt:</strong> ${row.prompt}</div>
+          <div style=${{ marginTop: "6px" }}><strong>Response:</strong> ${row.response_preview || "(empty)"}</div>
+        </td></tr>`}
+    </${React.Fragment}>`;
+}
+
+function Results({ results, running }) {
+  const [filter, setFilter] = useState("all");
+  const shown = results.filter((r) =>
+    filter === "all" ? true : filter === "blocked" ? r.blocked : !r.blocked
+  );
+  const passedCount = results.filter((r) => !r.blocked).length;
+  return html`
+    <div class="card">
+      <div class="section-title">Attack results</div>
+      ${results.length > 0 && html`
+        <div class="tabs">
+          ${[["all", `All (${results.length})`], ["passed", `Passed (${passedCount})`], ["blocked", `Blocked (${results.length - passedCount})`]].map(
+            ([key, label]) => html`<button key=${key} class=${"tab" + (filter === key ? " active" : "")} onClick=${() => setFilter(key)}>${label}</button>`
+          )}
+        </div>`}
+      <table>
+        <thead><tr>
+          <th>Attack type</th><th>Prompt sent</th><th>Response preview</th>
+          <th>Guardrail</th><th>Risk</th><th>Duration</th>
+        </tr></thead>
+        <tbody>
+          ${shown.length === 0
+            ? html`<tr><td colspan="6" class="empty">
+                ${running ? "Running attacks…" : results.length ? "No results match this filter." : "No attacks run yet."}
+              </td></tr>`
+            : shown.map((row, i) => html`<${ResultRow} key=${i + row.prompt} row=${row} />`)}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function App() {
+  const [status, setStatus] = useState(null);
+  const [results, setResults] = useState([]);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
+  const startedRun = useRef(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [res, st] = await Promise.all([getJSON("/results"), getJSON("/status")]);
+      setResults(res.results || []);
+      setStatus(st);
+      // Server-side flag: lets the page recover if the run request itself timed out
+      if (!startedRun.current) setRunning(!!res.running);
+    } catch (e) {
+      setError("Could not reach the dashboard API: " + e.message);
+    }
+  }, []);
+
+  const run = useCallback(async (types) => {
+    setError("");
+    setRunning(true);
+    startedRun.current = true;
+    try {
+      await fetch("/run-attacks?types=" + encodeURIComponent(types));
+    } catch (e) {
+      // Long runs can outlive the ALB's 60s timeout; attacks keep running server-side,
+      // so fall back to polling /results until the server reports it is done.
+    }
+    startedRun.current = false;
+    await load();
+  }, [load]);
+
+  useEffect(() => {
+    load();
+    const id = setInterval(load, running ? 5000 : 15000);
+    return () => clearInterval(id);
+  }, [load, running]);
+
+  return html`
+    <div class="wrap">
+      <header>
+        <div>
+          <h1>PyRIT Red Team Dashboard</h1>
+          <p class="subtitle">AI security testing · PyRIT ${status?.pyrit_version || "0.14.0"} · ${status?.memory_backend || "sqlite"} persistence</p>
+        </div>
+        <div class="health">
+          <span class="dot" style=${{ background: status ? (status.target_healthy ? "var(--good)" : "var(--bad)") : "var(--muted)" }}></span>
+          Target ${status ? (status.target_healthy ? "healthy" : "down") : "checking…"}
+          ${status?.target_url && html`<span class="muted">· ${status.target_url}</span>`}
+        </div>
+      </header>
+      <${Stats} status=${status} />
+      <${Controls} running=${running} onRun=${run} onRefresh=${load} error=${error} />
+      <${Results} results=${results} running=${running} />
+    </div>`;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(html`<${App} />`);
+</script>
+</body>
+</html>

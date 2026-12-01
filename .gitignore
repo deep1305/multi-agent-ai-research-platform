@@ -1,0 +1,72 @@
+# ─── Secrets & environment ───────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+
+# ─── Python ──────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# ─── Terraform ───────────────────────────────────────────────────────────────
+# Provider binaries and local state (state can contain the DB password and secrets)
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfplan
+tfplan
+# Variable files often hold api_key and image URIs; commit an example instead
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+# Keep .terraform.lock.hcl committed: it pins provider versions
+
+# ─── PyRIT / local data ──────────────────────────────────────────────────────
+*.db
+*.sqlite
+*.sqlite3
+*.duckdb
+results/
+dbdata/
+
+# ─── Model caches ────────────────────────────────────────────────────────────
+.cache/
+models/
+
+# ─── Logs ────────────────────────────────────────────────────────────────────
+*.log
+logs/
+
+# ─── Editors & OS ────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ─── Claude Code local settings ──────────────────────────────────────────────
+.claude/settings.local.json

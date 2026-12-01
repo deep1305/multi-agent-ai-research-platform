@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Research Agent</title>
+<!-- React 18 + htm from CDN: no build step, no Node server, zero extra container memory -->
+<script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/htm@3.1.1/dist/htm.umd.js"></script>
+<!-- Markdown rendering for reports; DOMPurify strips any HTML/script the LLM might emit -->
+<script crossorigin src="https://unpkg.com/marked@12.0.2/marked.min.js"></script>
+<script crossorigin src="https://unpkg.com/dompurify@3.1.6/dist/purify.min.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  :root{
+    --bg:#0d1117;--panel:#161b22;--border:#30363d;--line:#21262d;--hover:#1c2128;
+    --text:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;
+    --good:#3fb950;--bad:#f85149;--warn:#d29922;
+  }
+  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;padding:24px;line-height:1.5}
+  .wrap{max-width:1280px;margin:0 auto}
+  header{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:24px}
+  h1{color:var(--accent);font-size:1.7rem}
+  .subtitle{color:var(--muted);font-size:.85rem}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .chip{font-size:.75rem;color:var(--muted);background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:3px 10px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+  .dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+  .grid{display:grid;grid-template-columns:minmax(320px,420px) 1fr;gap:20px;align-items:start}
+  @media (max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:20px;margin-bottom:20px}
+  .section-title{color:var(--accent);font-size:1rem;font-weight:600;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+  label{display:block;color:var(--muted);font-size:.8rem;margin-bottom:6px}
+  input,select,textarea{width:100%;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:10px 12px;border-radius:6px;font-size:.92rem;outline:none;font-family:inherit}
+  input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+  textarea{resize:vertical;min-height:84px}
+  .field{margin-bottom:14px}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .btn{background:#238636;color:#fff;border:none;padding:10px 20px;border-radius:6px;font-size:.92rem;cursor:pointer;font-weight:600;display:inline-flex;align-items:center;gap:8px;justify-content:center}
+  .btn:hover{background:#2ea043}
+  .btn:disabled{opacity:.5;cursor:not-allowed}
+  .btn-full{width:100%}
+  .btn-gray{background:var(--line);border:1px solid var(--border);color:var(--text)}
+  .btn-gray:hover{background:var(--border)}
+  .btn-sm{padding:4px 12px;font-size:.78rem;font-weight:500}
+  .hint{color:var(--muted);font-size:.78rem;margin-top:6px}
+  .ok{color:var(--good)} .err{color:var(--bad)}
+  .examples{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .example{background:none;border:1px dashed var(--border);color:var(--muted);border-radius:999px;padding:3px 10px;font-size:.75rem;cursor:pointer}
+  .example:hover{border-color:var(--accent);color:var(--accent)}
+  .spinner{width:14px;height:14px;border:2px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:spin .7s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .status{padding:4px 12px;border-radius:999px;font-size:.8rem;font-weight:600;display:inline-flex;align-items:center;gap:6px}
+  .s-pending{background:#2d333b;color:var(--muted)}
+  .s-done{background:#1f3d2b;color:var(--good)}
+  .s-error{background:#3d1f1f;color:var(--bad)}
+  .s-blocked{background:#3d2d1f;color:var(--warn)}
+  .meta{color:var(--muted);font-size:.78rem}
+  .tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin:16px 0 0}
+  .tab{background:none;border:none;border-bottom:2px solid transparent;color:var(--muted);padding:8px 14px;font-size:.85rem;cursor:pointer;margin-bottom:-1px}
+  .tab.active{color:var(--text);border-bottom-color:var(--accent)}
+  .tab:disabled{opacity:.4;cursor:not-allowed}
+  .panel{background:var(--bg);border:1px solid var(--border);border-top:none;border-radius:0 0 6px 6px;padding:18px;max-height:62vh;overflow-y:auto}
+  .report{font-size:.92rem}
+  .report h1,.report h2,.report h3{color:var(--text);margin:1.1em 0 .5em;line-height:1.3}
+  .report h1{font-size:1.35rem}.report h2{font-size:1.15rem}.report h3{font-size:1rem}
+  .report p,.report ul,.report ol{margin-bottom:.8em}
+  .report ul,.report ol{padding-left:1.4em}
+  .report a{color:var(--accent)}
+  .report code{background:var(--line);padding:1px 5px;border-radius:4px;font-size:.85em}
+  .report pre{background:var(--line);padding:12px;border-radius:6px;overflow-x:auto;margin-bottom:.8em}
+  .report blockquote{border-left:3px solid var(--border);padding-left:12px;color:var(--muted)}
+  .report table{border-collapse:collapse;margin-bottom:.8em}
+  .report th,.report td{border:1px solid var(--border);padding:6px 10px}
+  .plain{white-space:pre-wrap;font-size:.9rem}
+  .diff{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.8rem;white-space:pre-wrap;word-break:break-word}
+  .d-add{color:var(--good)} .d-del{color:var(--bad)} .d-hunk{color:var(--warn)} .d-file{color:var(--accent);font-weight:600}
+  .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+  .empty{color:var(--muted);text-align:center;padding:48px 16px;font-size:.9rem}
+  .empty strong{display:block;color:var(--text);font-size:1rem;margin-bottom:6px}
+  .msgs{display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto}
+  .msg{padding:8px 12px;border-radius:8px;font-size:.82rem;max-width:90%;word-break:break-word}
+  .msg-user{background:#1f2d3d;align-self:flex-end}
+  .msg-assistant{background:var(--hover);align-self:flex-start;color:var(--muted)}
+  .msg b{display:block;font-size:.7rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-bottom:2px}
+  .history{list-style:none}
+  .history li{display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);font-size:.82rem;cursor:pointer}
+  .history li:hover span:first-child{color:var(--accent)}
+  .history li:last-child{border-bottom:none}
+  .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.75rem}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+const { useState, useEffect, useRef, useCallback } = React;
+const html = htm.bind(React.createElement);
+
+const API = window.location.hostname === "localhost" && window.location.port !== "8000" ? "http://localhost:8000" : "";
+const KEY_STORE = "research_agent_api_key";
+const HISTORY_STORE = "research_agent_history";
+const POLL_MS = 3000;
+const POLL_LIMIT_MS = 10 * 60 * 1000; // give up after 10 minutes
+const EXAMPLES = ["AI chip market trends", "Solid-state battery progress", "Quantum error correction", "RAG evaluation methods"];
+
+// ─── helpers ────────────────────────────────────────────────────────────────
+
+const authHeaders = (key, json = true) => {
+  const h = json ? { "Content-Type": "application/json" } : {};
+  if (key) h["X-API-Key"] = key;
+  return h;
+};
+
+async function api(path, key, opts = {}) {
+  const r = await fetch(API + path, { ...opts, headers: { ...authHeaders(key, !!opts.body), ...(opts.headers || {}) } });
+  if (r.status === 401 || r.status === 403) throw new Error("Unauthorized: check your API key.");
+  if (r.status === 429) throw new Error("Rate limit reached. Wait a minute and try again.");
+  let data = null;
+  try { data = await r.json(); } catch { /* non-JSON body */ }
+  if (!r.ok) throw new Error((data && data.detail) || `Request failed (${r.status})`);
+  return data;
+}
+
+const renderMarkdown = (text) =>
+  window.marked && window.DOMPurify ? DOMPurify.sanitize(marked.parse(text || "")) : null;
+
+const fmtElapsed = (s) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`);
+
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const loadHistory = () => { try { return JSON.parse(localStorage.getItem(HISTORY_STORE)) || []; } catch { return []; } };
+
+// ─── components ─────────────────────────────────────────────────────────────
+
+function Header({ health, stats }) {
+  const r = stats?.redis;
+  return html`
+    <header>
+      <div>
+        <h1>Autonomous Research Agent</h1>
+        <p class="subtitle">LangGraph · TensorZero · AWS Bedrock Guardrails · semantic cache · short- and long-term memory</p>
+      </div>
+      <div class="chips">
+        <span class="chip">
+          <span class="dot" style=${{ background: health == null ? "var(--muted)" : health === "ok" ? "var(--good)" : "var(--bad)" }}></span>
+          API ${health == null ? "checking…" : health === "ok" ? "healthy" : health}
+        </span>
+        ${r && html`
+          <span class="chip">${r.cache_entries} cached</span>
+          <span class="chip">${r.active_sessions} sessions</span>
+          <span class="chip">${r.memory_used_mb} MB Redis</span>`}
+      </div>
+    </header>`;
+}
+
+function ApiKeyCard({ apiKey, setApiKey }) {
+  const [draft, setDraft] = useState(apiKey);
+  const [msg, setMsg] = useState(apiKey ? "Key loaded from this browser." : "");
+  const save = () => {
+    const k = draft.trim();
+    if (k) { localStorage.setItem(KEY_STORE, k); setMsg("Key saved in this browser."); }
+    else { localStorage.removeItem(KEY_STORE); setMsg("Key cleared."); }
+    setApiKey(k);
+  };
+  return html`
+    <div class="card">
+      <div class="section-title">API key</div>
+      <div style=${{ display: "flex", gap: "8px" }}>
+        <input type="password" value=${draft} placeholder="X-API-Key" onChange=${(e) => setDraft(e.target.value)}
+               onKeyDown=${(e) => e.key === "Enter" && save()} />
+        <button class="btn btn-gray" onClick=${save}>Save</button>
+      </div>
+      ${msg && html`<div class=${"hint " + (apiKey ? "ok" : "")}>${msg}</div>`}
+    </div>`;
+}
+
+function ResearchForm({ busy, sessionId, onSubmit, onNewSession }) {
+  const [topic, setTopic] = useState("");
+  const [format, setFormat] = useState("text");
+  const submit = () => topic.trim() && !busy && onSubmit(topic.trim(), format);
+  return html`
+    <div class="card">
+      <div class="section-title">New research</div>
+      <div class="field">
+        <label>Topic</label>
+        <textarea value=${topic} placeholder="e.g. Quantum computing advances in 2026"
+                  onChange=${(e) => setTopic(e.target.value)}
+                  onKeyDown=${(e) => (e.ctrlKey || e.metaKey) && e.key === "Enter" && submit()}></textarea>
+        <div class="examples">
+          ${EXAMPLES.map((ex) => html`<button key=${ex} class="example" onClick=${() => setTopic(ex)}>${ex}</button>`)}
+        </div>
+      </div>
+      <div class="row2 field">
+        <div>
+          <label>Output</label>
+          <select value=${format} onChange=${(e) => setFormat(e.target.value)}>
+            <option value="text">Report</option>
+            <option value="pdf">Report + PDF</option>
+            <option value="json">Report + structured JSON</option>
+          </select>
+        </div>
+        <div>
+          <label>Session</label>
+          <div style=${{ display: "flex", gap: "6px", alignItems: "center", height: "41px" }}>
+            <span class="mono" style=${{ color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis" }} title=${sessionId || ""}>
+              ${sessionId ? sessionId.slice(0, 8) + "…" : "new"}
+            </span>
+            ${sessionId && html`<button class="btn btn-gray btn-sm" onClick=${onNewSession}>Reset</button>`}
+          </div>
+        </div>
+      </div>
+      <button class="btn btn-full" disabled=${busy || !topic.trim()} onClick=${submit}>
+        ${busy ? html`<span class="spinner"></span> Researching…` : "Start research"}
+      </button>
+      <div class="hint">Ctrl + Enter to submit. Follow-up questions in the same session use earlier answers as context.</div>
+    </div>`;
+}
+
+function SessionCard({ messages }) {
+  return html`
+    <div class="card">
+      <div class="section-title">Session memory</div>
+      ${messages.length === 0
+        ? html`<div class="hint">No messages yet. The agent remembers the last few turns of this session.</div>`
+        : html`<div class="msgs">
+            ${messages.map((m, i) => html`
+              <div key=${i} class=${"msg msg-" + m.role}><b>${m.role}</b>${m.content}</div>`)}
+          </div>`}
+    </div>`;
+}
+
+function HistoryCard({ history, onPick }) {
+  if (!history.length) return null;
+  return html`
+    <div class="card">
+      <div class="section-title">Recent topics</div>
+      <ul class="history">
+        ${history.map((h) => html`
+          <li key=${h.jobId} onClick=${() => onPick(h)} title="Reopen this result (kept for 1 hour)">
+            <span>${h.topic}</span>
+            <span class="meta">${new Date(h.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+          </li>`)}
+      </ul>
+    </div>`;
+}
+
+function DiffView({ diff }) {
+  if (!diff || diff.startsWith("No ")) {
+    return html`<div class="empty"><strong>No earlier report to compare</strong>A diff appears once this exact topic has been researched at least twice.</div>`;
+  }
+  return html`<div class="diff">
+    ${diff.split("\n").map((line, i) => {
+      const cls = line.startsWith("+++") || line.startsWith("---") ? "d-file"
+        : line.startsWith("@@") ? "d-hunk"
+        : line.startsWith("+") ? "d-add"
+        : line.startsWith("-") ? "d-del" : "";
+      return html`<div key=${i} class=${cls}>${line || " "}</div>`;
+    })}
+  </div>`;
+}
+
+function ResultCard({ job, result, error, elapsed, apiKey }) {
+  const [tab, setTab] = useState("report");
+  const [copied, setCopied] = useState("");
+  useEffect(() => setTab("report"), [job?.jobId]);
+
+  if (!job) {
+    return html`<div class="card"><div class="empty">
+      <strong>No research yet</strong>
+      Enter a topic on the left. Results come from the semantic cache, long-term memory, or a fresh multi-agent run.
+    </div></div>`;
+  }
+
+  const status = error ? "error" : result ? result.status : "pending";
+  const label = {
+    pending: html`<span class="spinner" style=${{ borderTopColor: "var(--muted)" }}></span> Processing · ${fmtElapsed(elapsed)}`,
+    done: "Complete", blocked: "Blocked by guardrail", error: "Failed",
+  }[status] || status;
+  const done = status === "done";
+  const reportHtml = done ? renderMarkdown(result.report) : null;
+
+  const flash = (what) => { setCopied(what); setTimeout(() => setCopied(""), 1500); };
+  const copyText = async (text, what) => { await navigator.clipboard.writeText(text); flash(what); };
+
+  const downloadPdf = async () => {
+    try {
+      if (result.pdf_base64) {
+        const bytes = Uint8Array.from(atob(result.pdf_base64), (c) => c.charCodeAt(0));
+        return downloadBlob(new Blob([bytes], { type: "application/pdf" }), `report-${job.jobId}.pdf`);
+      }
+      // A plain <a href> can't send the X-API-Key header, so fetch the PDF and save it as a blob
+      const r = await fetch(`${API}/result/${job.jobId}/pdf`, { headers: authHeaders(apiKey, false) });
+      if (!r.ok) throw new Error(`PDF request failed (${r.status})`);
+      downloadBlob(await r.blob(), `report-${job.jobId}.pdf`);
+    } catch (e) { alert(e.message); }
+  };
+
+  const jsonPayload = () => JSON.stringify({
+    report_id: job.jobId, topic: job.topic, report: result.report, structured: result.structured || null,
+  }, null, 2);
+
+  return html`
+    <div class="card">
+      <div class="section-title" style=${{ alignItems: "flex-start" }}>
+        <span style=${{ color: "var(--text)", fontSize: "1.05rem" }}>${job.topic}</span>
+      </div>
+      <div style=${{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
+        <span class=${"status s-" + status}>${label}</span>
+        <span class="meta mono">job ${job.jobId.slice(0, 8)}</span>
+        ${done && elapsed > 0 && html`<span class="meta">in ${fmtElapsed(elapsed)}</span>`}
+      </div>
+
+      ${(status === "error" || status === "blocked") && html`
+        <div class="hint err" style=${{ marginTop: "12px" }}>${error || result?.error || "Unknown error"}</div>`}
+
+      ${status === "pending" && html`
+        <div class="hint" style=${{ marginTop: "12px" }}>
+          Checking the cache and memory first; a fresh multi-agent run usually takes 30 seconds to a few minutes.
+        </div>`}
+
+      ${done && html`
+        <div class="tabs">
+          <button class=${"tab" + (tab === "report" ? " active" : "")} onClick=${() => setTab("report")}>Report</button>
+          <button class=${"tab" + (tab === "diff" ? " active" : "")} onClick=${() => setTab("diff")}>Changes vs previous</button>
+          ${result.structured && html`<button class=${"tab" + (tab === "json" ? " active" : "")} onClick=${() => setTab("json")}>Structured JSON</button>`}
+        </div>
+        <div class="panel">
+          ${tab === "report" && (reportHtml
+            ? html`<div class="report" dangerouslySetInnerHTML=${{ __html: reportHtml }}></div>`
+            : html`<div class="plain">${result.report}</div>`)}
+          ${tab === "diff" && html`<${DiffView} diff=${result.diff} />`}
+          ${tab === "json" && html`<pre class="diff">${JSON.stringify(result.structured, null, 2)}</pre>`}
+        </div>
+        <div class="actions">
+          <button class="btn btn-gray btn-sm" onClick=${downloadPdf}>Download PDF</button>
+          <button class="btn btn-gray btn-sm" onClick=${() => copyText(result.report, "report")}>${copied === "report" ? "Copied ✓" : "Copy report"}</button>
+          <button class="btn btn-gray btn-sm" onClick=${() => copyText(jsonPayload(), "json")}>${copied === "json" ? "Copied ✓" : "Copy JSON"}</button>
+          <button class="btn btn-gray btn-sm" onClick=${() => downloadBlob(new Blob([result.report], { type: "text/markdown" }), `report-${job.jobId}.md`)}>Download .md</button>
+        </div>`}
+    </div>`;
+}
+
+// ─── app ────────────────────────────────────────────────────────────────────
+
+function App() {
+  const [apiKey, setApiKey] = useState(localStorage.getItem(KEY_STORE) || "");
+  const [health, setHealth] = useState(null);
+  const [stats, setStats] = useState(null);
+  const [sessionId, setSessionId] = useState("");
+  const [messages, setMessages] = useState([]);
+  const [history, setHistory] = useState(loadHistory);
+  const [job, setJob] = useState(null);       // { jobId, topic, startedAt }
+  const [result, setResult] = useState(null); // response from /result
+  const [error, setError] = useState("");
+  const [elapsed, setElapsed] = useState(0);
+  const pollRef = useRef(null);
+  const sessionIdRef = useRef(sessionId);
+  useEffect(() => { sessionIdRef.current = sessionId; }, [sessionId]);
+
+  const busy = !!job && !result && !error;
+
+  // Health (no auth) and stats (auth) in the header
+  const refreshHeader = useCallback(async () => {
+    try { const h = await api("/health"); setHealth(h.status); } catch { setHealth("unreachable"); }
+    if (apiKey) { try { setStats(await api("/stats", apiKey)); } catch { setStats(null); } }
+  }, [apiKey]);
+  useEffect(() => { refreshHeader(); const id = setInterval(refreshHeader, 30000); return () => clearInterval(id); }, [refreshHeader]);
+
+  const loadSession = useCallback(async (sid) => {
+    if (!sid) return setMessages([]);
+    try { const d = await api(`/session/${sid}`, apiKey); setMessages(d.messages || []); } catch { /* ignore */ }
+  }, [apiKey]);
+
+  // Elapsed timer while a job is running
+  useEffect(() => {
+    if (!busy) return;
+    const id = setInterval(() => setElapsed(Math.round((Date.now() - job.startedAt) / 1000)), 1000);
+    return () => clearInterval(id);
+  }, [busy, job]);
+
+  const stopPolling = () => { clearInterval(pollRef.current); pollRef.current = null; };
+  useEffect(() => stopPolling, []);
+
+  const poll = useCallback((j) => {
+    stopPolling();
+    pollRef.current = setInterval(async () => {
+      if (Date.now() - j.startedAt > POLL_LIMIT_MS) {
+        stopPolling(); setError("Timed out waiting for a result. The job may still finish; reopen it from Recent topics."); return;
+      }
+      try {
+        const d = await api(`/result/${j.jobId}`, apiKey);
+        if (d.status === "pending") return;
+        stopPolling();
+        setElapsed(Math.round((Date.now() - j.startedAt) / 1000));
+        setResult(d);
+        loadSession(sessionIdRef.current);
+        refreshHeader();
+      } catch (e) { stopPolling(); setError(e.message); }
+    }, POLL_MS);
+  }, [apiKey, loadSession, refreshHeader]);
+
+  const submit = async (topic, format) => {
+    setResult(null); setError(""); setElapsed(0);
+    const startedAt = Date.now();
+    setJob({ jobId: "submitting", topic, startedAt });
+    try {
+      const d = await api("/research", apiKey, {
+        method: "POST",
+        body: JSON.stringify({ topic, output_format: format, session_id: sessionId }),
+      });
+      const j = { jobId: d.job_id, topic, startedAt };
+      setJob(j);
+      setSessionId(d.session_id);
+      sessionIdRef.current = d.session_id;
+      loadSession(d.session_id);
+      const h = [{ jobId: d.job_id, topic, at: startedAt }, ...history.filter((x) => x.topic !== topic)].slice(0, 8);
+      setHistory(h); localStorage.setItem(HISTORY_STORE, JSON.stringify(h));
+      poll(j);
+    } catch (e) { setError(e.message); }
+  };
+
+  const reopen = (h) => {
+    setResult(null); setError(""); setElapsed(0);
+    const j = { jobId: h.jobId, topic: h.topic, startedAt: Date.now() };
+    setJob(j); poll(j);
+  };
+
+  const newSession = () => { setSessionId(""); sessionIdRef.current = ""; setMessages([]); };
+
+  return html`
+    <div class="wrap">
+      <${Header} health=${health} stats=${stats} />
+      <div class="grid">
+        <div>
+          <${ApiKeyCard} apiKey=${apiKey} setApiKey=${setApiKey} />
+          <${ResearchForm} busy=${busy} sessionId=${sessionId} onSubmit=${submit} onNewSession=${newSession} />
+          <${SessionCard} messages=${messages} />
+          <${HistoryCard} history=${history} onPick=${reopen} />
+        </div>
+        <div>
+          <${ResultCard} job=${job} result=${result} error=${error} elapsed=${elapsed} apiKey=${apiKey} />
+        </div>
+      </div>
+    </div>`;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(html`<${App} />`);
+</script>
+</body>
+</html>
