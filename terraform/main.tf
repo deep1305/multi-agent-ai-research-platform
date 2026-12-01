@@ -10,9 +10,11 @@ terraform {
     }
   }
 
+  # The bucket name is account-specific, so it is supplied at init time:
+  #   terraform init -backend-config=backend.hcl
+  # bootstrap.bat writes backend.hcl (gitignored); see backend.hcl.example.
   backend "s3" {
-    bucket         = "research-agent-tfstate-475553617620" # must match bootstrap.bat (account ID suffix keeps it globally unique)
-    key            = "terraform.tfstate"
+    key           = "terraform.tfstate"
     region         = "us-east-1"
     dynamodb_table = "research-agent-tf-locks"
     encrypt        = true

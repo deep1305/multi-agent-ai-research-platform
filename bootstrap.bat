@@ -57,8 +57,10 @@ echo Bootstrap complete.
 echo   S3 bucket  : %BUCKET% (versioned, encrypted, private)
 echo   DynamoDB   : %TABLE% (state locking)
 echo.
-echo Make sure terraform\main.tf uses: bucket = "%BUCKET%"
-echo Next step: cd terraform  then  terraform init  then  terraform apply
+rem Write the account-specific bucket name to a gitignored file so it stays out of the repo
+> "%~dp0terraform\backend.hcl" echo bucket = "%BUCKET%"
+echo Wrote terraform\backend.hcl
+echo Next step: cd terraform  then  terraform init -backend-config=backend.hcl  then  terraform apply
 endlocal
 exit /b 0
 
