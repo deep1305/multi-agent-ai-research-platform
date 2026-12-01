@@ -89,7 +89,10 @@ async def ltm_search_related(config: Config, topic: str) -> str | None:
             """
             SELECT report FROM reports
             WHERE 1 - (embedding <=> $1::vector) BETWEEN 0.5 AND $2
-            ORDER BY created_at DESC LIMIT 1
+            -- closest topic first (not newest), so the writer gets the most relevant context;
+            -- ordering by distance also lets the ivfflat index serve the query
+            ORDER BY embedding <=> $1::vector, created_at DESC
+            LIMIT 1
             """,
             str(embedding), config.ltm_threshold - 0.01,
         )

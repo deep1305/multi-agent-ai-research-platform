@@ -7,10 +7,20 @@ from functools import lru_cache
 
 @lru_cache(maxsize=1)
 def _load_secret() -> dict:
+    """
+    Merge the two secrets (read once at startup; restart the task to pick up changes):
+      research-agent/config   : managed by Terraform (endpoints, IDs, tuning)
+      research-agent/llm-keys : third-party API keys entered by hand, never overwritten by Terraform
+    """
     region = os.environ.get("AWS_REGION", "us-east-1")
     client = boto3.client("secretsmanager", region_name=region)
-    response = client.get_secret_value(SecretId="research-agent/config")
-    return json.loads(response["SecretString"])
+    data = json.loads(client.get_secret_value(SecretId="research-agent/config")["SecretString"])
+    try:
+        keys = json.loads(client.get_secret_value(SecretId="research-agent/llm-keys")["SecretString"])
+        data.update({k: v for k, v in keys.items() if v and v != "REPLACE_ME"})
+    except client.exceptions.ResourceNotFoundException:
+        pass  # older deployments kept the keys in research-agent/config
+    return data
 
 
 class Config:
@@ -59,6 +69,14 @@ class Config:
         # hostname = unique per ECS task = safe for horizontal scaling
         self.consumer_name: str = data.get("CONSUMER_NAME", socket.gethostname())
         self.result_ttl: int = int(data.get("RESULT_TTL", 3600))
+        self.stream_maxlen: int = int(data.get("STREAM_MAXLEN", 10000))  # cap on stored job entries
+        # Stuck-job recovery: a job idle this long is assumed to have lost its worker.
+        # Must be longer than the slowest real job, or a running job gets picked up twice.
+        self.job_claim_idle_ms: int = int(data.get("JOB_CLAIM_IDLE_MS", 15 * 60 * 1000))
+        self.job_claim_interval_s: int = int(data.get("JOB_CLAIM_INTERVAL_S", 60))
+        self.job_max_deliveries: int = int(data.get("JOB_MAX_DELIVERIES", 3))
+        # Max research pipelines running at once in one ECS task (protects its 4 GB RAM)
+        self.worker_concurrency: int = int(data.get("WORKER_CONCURRENCY", 3))
 
         # Agent tuning
         self.agent_report_truncate: int = int(data.get("AGENT_REPORT_TRUNCATE", 3000))

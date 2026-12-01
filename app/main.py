@@ -5,7 +5,7 @@ import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime
 from fastapi import FastAPI, HTTPException, Request, Depends
-from fastapi.responses import Response, FileResponse
+from fastapi.responses import Response, FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import redis.asyncio as aioredis
@@ -22,9 +22,9 @@ from app.auth import require_api_key
 from app.cache import cache_get, cache_set
 from app.guardrails import validate_input, validate_output
 from app.memory import session_add, session_get, ltm_search, ltm_search_related, ltm_store, ltm_diff, db_migrate
-from app.queue import push_job, get_result, set_result, ensure_group, consume_jobs, ack_job
+from app.queue import push_job, get_result, set_result, ensure_group, consume_jobs, ack_job, reclaim_stale_jobs
 from app.agents import build_graph, ResearchState
-from app.output import generate_pdf, generate_json_report, get_report_diff
+from app.output import generate_pdf, generate_json_report, get_report_diff, summarize_report_changes
 from app.eval import evaluate_report, run_batch_evaluation, fetch_recent_topics
 
 config = Config()
@@ -32,8 +32,21 @@ redis_client: aioredis.Redis = None
 graph = None
 
 
+def _client_ip(request: Request) -> str:
+    """
+    The real caller's IP. Behind the ALB, request.client.host is the load balancer's
+    own IP, so every user would share one rate-limit bucket. The ALB appends the
+    address it actually received the connection from to X-Forwarded-For, so the
+    LAST entry is trustworthy; earlier entries can be forged by the client.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
 async def _rate_limit(request: Request) -> None:
-    client_ip = request.client.host
+    client_ip = _client_ip(request)
     key = f"ratelimit:{client_ip}"
     count = await redis_client.incr(key)
     if count == 1:
@@ -42,15 +55,63 @@ async def _rate_limit(request: Request) -> None:
         raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again later.")
 
 
+_running_jobs: set[asyncio.Task] = set()  # strong refs so tasks aren't garbage-collected mid-run
+
+
+async def _run_job(job: dict, slots: asyncio.Semaphore) -> None:
+    try:
+        await _process_job(job["data"], job["msg_id"])
+    finally:
+        slots.release()
+
+
 async def _worker_loop():
-    await ensure_group(redis_client, config)
+    """
+    Pull jobs from the Redis stream, running at most config.worker_concurrency at once.
+
+    A free slot is reserved BEFORE reading the next job. Jobs beyond capacity therefore
+    stay in the stream, where another ECS task can take them, instead of piling up in
+    this process's memory (each pipeline holds an embedding model, LLM calls and a DB
+    connection; 50 at once would exhaust a 4 GB task).
+    """
+    # Retry until the consumer group exists: if Redis is briefly unreachable at startup,
+    # an exception here would otherwise end this background task and no job would run.
     while True:
         try:
-            jobs = await consume_jobs(redis_client, config)
-            for job in jobs:
-                asyncio.create_task(_process_job(job["data"], job["msg_id"]))
+            await ensure_group(redis_client, config)
+            break
         except Exception:
+            logger.exception("Could not create the job consumer group; retrying in 5 s")
+            await asyncio.sleep(5)
+    slots = asyncio.Semaphore(config.worker_concurrency)
+    loop = asyncio.get_running_loop()
+    next_reclaim = 0.0
+    while True:
+        await slots.acquire()  # wait here while all slots are busy
+        try:
+            jobs = []
+            # Periodically pick up a job orphaned by a worker that died mid-job
+            if loop.time() >= next_reclaim:
+                jobs = await reclaim_stale_jobs(redis_client, config, count=1)
+                if jobs:
+                    logger.info("Reclaimed a stale job")
+                    next_reclaim = 0.0  # keep draining orphans while there are any
+                else:
+                    next_reclaim = loop.time() + config.job_claim_interval_s
+            if not jobs:
+                jobs = await consume_jobs(redis_client, config)  # count=1, blocks up to 5 s
+        except Exception:
+            logger.exception("Worker loop error")
+            slots.release()
             await asyncio.sleep(1)
+            continue
+
+        if not jobs:
+            slots.release()
+            continue
+        task = asyncio.create_task(_run_job(jobs[0], slots))
+        _running_jobs.add(task)
+        task.add_done_callback(_running_jobs.discard)
 
 
 async def _process_job(data: dict, msg_id: str):
@@ -68,14 +129,15 @@ async def _process_job(data: dict, msg_id: str):
         cached = await cache_get(redis_client, config, topic)
         if cached:
             log.info("Cache hit")
+            # Reused report: already stored in LTM when it was first generated,
+            # so storing it again would only add a duplicate row.
             report_text = cached
-            await ltm_store(config, topic, report_text, str(uuid.uuid4()))
         else:
             ltm_hit = await ltm_search(config, topic)
             if ltm_hit:
                 log.info("LTM hit")
+                # Reused report: already in LTM, so don't store a duplicate.
                 report_text = ltm_hit["report"]
-                await ltm_store(config, topic, report_text, str(uuid.uuid4()))
             else:
                 log.info("Running multi-agent pipeline")
                 # Find a related (not identical) previous report for the writer to reference
@@ -162,15 +224,21 @@ async def frontend():
 
 @app.get("/health")
 async def health():
+    """
+    ALB target health check. Every request path depends on Redis (rate limit, job
+    queue, results, sessions), so a task that can't reach it must report 503: the
+    ALB then stops routing to it and ECS replaces it. Returning 200 with "degraded"
+    in the body (as before) kept sending users to a task that could only fail.
+
+    The ping has its own short timeout, because a hung Redis connection would
+    otherwise stall this check past the ALB's 5 s timeout with no clear signal.
+    """
     try:
-        await redis_client.ping()
-        redis_ok = True
-    except Exception:
-        redis_ok = False
-    return {
-        "status": "ok" if redis_ok else "degraded",
-        "redis": "ok" if redis_ok else "error",
-    }
+        await asyncio.wait_for(redis_client.ping(), timeout=2)
+        return {"status": "ok", "redis": "ok"}
+    except Exception as e:
+        logger.warning(f"Health check failed: Redis unreachable ({type(e).__name__})")
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "redis": "error"})
 
 
 @app.post("/research", dependencies=[Depends(require_api_key), Depends(_rate_limit)])
@@ -202,6 +270,15 @@ async def get_session(session_id: str):
 async def report_diff(topic: str):
     diff = await get_report_diff(config, topic)
     return {"topic": topic, "diff": diff or "No previous report found."}
+
+
+@app.get("/changes/{topic}", dependencies=[Depends(require_api_key), Depends(_rate_limit)])
+async def report_changes(topic: str):
+    """AI summary of factual changes between the two newest reports on a topic (on demand)."""
+    changes = await summarize_report_changes(config, redis_client, topic)
+    if changes is None:
+        return {"topic": topic, "summary": None, "message": "Need at least two reports on this topic to compare."}
+    return {"topic": topic, **changes}
 
 
 @app.get("/result/{job_id}/pdf", dependencies=[Depends(require_api_key)])

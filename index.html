@@ -250,11 +250,41 @@ function HistoryCard({ history, onPick }) {
     </div>`;
 }
 
-function DiffView({ diff }) {
+function ChangeSummary({ topic, apiKey }) {
+  const [state, setState] = useState({ loading: false, data: null, error: "" });
+  const load = async () => {
+    setState({ loading: true, data: null, error: "" });
+    try {
+      const d = await api(`/changes/${encodeURIComponent(topic)}`, apiKey);
+      setState({ loading: false, data: d, error: "" });
+    } catch (e) { setState({ loading: false, data: null, error: e.message }); }
+  };
+  const { loading, data, error } = state;
+  const summaryHtml = data?.summary ? renderMarkdown(data.summary) : null;
+  return html`
+    <div style=${{ marginBottom: "16px", paddingBottom: "16px", borderBottom: "1px solid var(--border)" }}>
+      <div style=${{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
+        <button class="btn btn-gray btn-sm" disabled=${loading} onClick=${load}>
+          ${loading ? html`<span class="spinner"></span> Comparing…` : data ? "Refresh summary" : "✨ Summarize what changed"}
+        </button>
+        <span class="meta">AI compares the facts, ignoring rewording · 1 LLM call, then cached</span>
+      </div>
+      ${error && html`<div class="hint err">${error}</div>`}
+      ${data && !data.summary && html`<div class="hint">${data.message}</div>`}
+      ${data?.summary && html`
+        <div class="meta" style=${{ marginTop: "12px" }}>${data.previous_date} → ${data.latest_date}</div>
+        ${summaryHtml
+          ? html`<div class="report" dangerouslySetInnerHTML=${{ __html: summaryHtml }}></div>`
+          : html`<div class="plain">${data.summary}</div>`}`}
+    </div>`;
+}
+
+function DiffView({ diff, topic, apiKey }) {
   if (!diff || diff.startsWith("No ")) {
     return html`<div class="empty"><strong>No earlier report to compare</strong>A diff appears once this exact topic has been researched at least twice.</div>`;
   }
-  return html`<div class="diff">
+  return html`<div><${ChangeSummary} topic=${topic} apiKey=${apiKey} />
+  <div class="diff">
     ${diff.split("\n").map((line, i) => {
       const cls = line.startsWith("+++") || line.startsWith("---") ? "d-file"
         : line.startsWith("@@") ? "d-hunk"
@@ -262,7 +292,7 @@ function DiffView({ diff }) {
         : line.startsWith("-") ? "d-del" : "";
       return html`<div key=${i} class=${cls}>${line || " "}</div>`;
     })}
-  </div>`;
+  </div></div>`;
 }
 
 function ResultCard({ job, result, error, elapsed, apiKey }) {
@@ -334,7 +364,7 @@ function ResultCard({ job, result, error, elapsed, apiKey }) {
           ${tab === "report" && (reportHtml
             ? html`<div class="report" dangerouslySetInnerHTML=${{ __html: reportHtml }}></div>`
             : html`<div class="plain">${result.report}</div>`)}
-          ${tab === "diff" && html`<${DiffView} diff=${result.diff} />`}
+          ${tab === "diff" && html`<${DiffView} diff=${result.diff} topic=${job.topic} apiKey=${apiKey} />`}
           ${tab === "json" && html`<pre class="diff">${JSON.stringify(result.structured, null, 2)}</pre>`}
         </div>
         <div class="actions">
@@ -367,7 +397,8 @@ function App() {
 
   // Health (no auth) and stats (auth) in the header
   const refreshHeader = useCallback(async () => {
-    try { const h = await api("/health"); setHealth(h.status); } catch { setHealth("unreachable"); }
+    try { const h = await api("/health"); setHealth(h.status); }
+    catch (e) { setHealth(e.message.includes("503") ? "unhealthy" : "unreachable"); }
     if (apiKey) { try { setStats(await api("/stats", apiKey)); } catch { setStats(null); } }
   }, [apiKey]);
   useEffect(() => { refreshHeader(); const id = setInterval(refreshHeader, 30000); return () => clearInterval(id); }, [refreshHeader]);
