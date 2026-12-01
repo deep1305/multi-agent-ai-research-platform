@@ -99,7 +99,7 @@ async def _worker_loop():
                 else:
                     next_reclaim = loop.time() + config.job_claim_interval_s
             if not jobs:
-                jobs = await consume_jobs(redis_client, config)  # count=1, blocks up to 5 s
+                jobs = await consume_jobs(redis_client, config)  # count=1, blocks up to 4 s
         except Exception:
             logger.exception("Worker loop error")
             slots.release()
